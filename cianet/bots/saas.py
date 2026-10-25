@@ -243,10 +243,12 @@ from cianet.core import (
     referral_stats,
     register_group_plan,
     remove_admin_or_reseller,
+    reap_dedicated_children,
     REQUIRED_CHATS_MAX,
     reseller_user_count,
     restore_backup_from_zip_async,
     _decrypt_cnb1_to_temp,
+    _dedicated_bot_process_alive,
     review_payment_atomic,
     revoke_capability,
     safe_callback_int,
@@ -4844,6 +4846,9 @@ class SaaSBot:
             return False, str(e)[:120]
 
     async def _owner_show_dedicated_bots(self, event):
+        # v2.23.10 (Task 54): زامبی‌ها را قبل از نمایش جمع کن — بدون این،
+        # رباتِ مرده «در حال اجرا» دیده می‌شد.
+        reap_dedicated_children()
         bots = list_dedicated_bots(limit=20)
         if not bots:
             await event.edit("🤖 هنوز هیچ ربات اختصاصی‌ای ثبت نشده.",
@@ -4854,7 +4859,7 @@ class SaaSBot:
         n_ok = 0
         for b in bots:
             state = DEDICATED_UI_STATE.get(b["status"], "off")
-            alive = _process_alive(b.get("pid") or 0)
+            alive = _dedicated_bot_process_alive(b.get("pid") or 0)
             # «active در دیتابیس ولی پروسه مرده» مهم‌ترین حالتِ خطاست و باید
             # قرمز دیده شود، نه سبز.
             if b["status"] == "active" and not alive:
@@ -4879,7 +4884,7 @@ class SaaSBot:
             await self._owner_show_dedicated_bots(event)
             return
         pid = b.get("pid") or _read_pidfile(b.get("bot_dir") or "")
-        alive = _process_alive(pid)
+        alive = _dedicated_bot_process_alive(pid)
         state = DEDICATED_UI_STATE.get(b["status"], "off")
         if b["status"] == "active" and not alive:
             state = "error"
@@ -4912,7 +4917,13 @@ class SaaSBot:
             body.append(f"{UI.dot(sec_on)} مجوز امنیت اکانت: "
                         + ("فعال" if sec_on else "غیرفعال"))
             buttons.append([UI.go("🔐 مجوز امنیت اکانت", f"dbcap:{b['id']}")])
-        if b["status"] == "active":
+        # v2.23.10 (Task 54): دکمهٔ درست برای رباتِ مرده — قبلاً فقط «توقف
+        # موقت» بود که عملاً علامت‌گذاریِ دوباره بود و کاربر را گیج می‌کرد.
+        # _dedicated_bot_toggle حالا روی active-but-dead مستقیم respawn می‌کند.
+        if b["status"] == "active" and not alive:
+            buttons.append([UI.confirm("🔄 راه‌اندازی مجدد (پروسه خاموش است)",
+                                       f"dedicated_toggle:{b['id']}")])
+        elif b["status"] == "active":
             buttons.append([UI.neutral("توقف موقت", f"dedicated_toggle:{b['id']}")])
         elif b["status"] in ("stopped", "revoked"):
             buttons.append([UI.confirm("اجرای دوباره", f"dedicated_toggle:{b['id']}")])
@@ -4943,6 +4954,24 @@ class SaaSBot:
             return
         if b["status"] == "active":
             pid = b.get("pid") or _read_pidfile(b.get("bot_dir") or "")
+            # v2.23.10 (Task 54): رباتِ «active ولی مرده» (کرش/کشته‌شده در
+            # پس‌زمینه) — قصدِ کاربر از زدنِ دکمه روی این ربات روشن‌کردنش
+            # است، نه توقفِ دوباره. قبلاً باید اول «توقف موقت» و بعد «اجرای
+            # دوباره» می‌زد؛ حالا همان یک دکمه spawn تازه می‌سازد.
+            if not _dedicated_bot_process_alive(pid):
+                try:
+                    bot_dir = _spawn_dedicated_bot(bot_id, b["owner_id"], b["token"])
+                    new_pid = _read_pidfile(bot_dir)
+                    update_dedicated_bot_status(
+                        bot_id, "active", bot_dir=bot_dir, pid=new_pid)
+                    log_action(event.sender_id, "dedicated_bot_respawned",
+                               f"bot#{bot_id} pid={new_pid} (was dead pid={pid})")
+                    await event.answer("🔄 پروسه مرده بود — ربات اختصاصی دوباره راه‌اندازی شد.")
+                except Exception as e:
+                    await event.answer(
+                        f"❌ راه‌اندازی مجدد ناموفق بود: {str(e)[:100]}", alert=True)
+                await self._owner_show_dedicated_bot_detail(event, bot_id)
+                return
             stopped = await _stop_process_by_pid(pid)
             update_dedicated_bot_status(bot_id, "stopped")
             log_action(event.sender_id, "dedicated_bot_stopped", f"bot#{bot_id} pid={pid}")
@@ -5138,7 +5167,7 @@ class SaaSBot:
             await event.answer("ربات اختصاصی پیدا نشد.", alert=True)
             return
         pid = b.get("pid") or _read_pidfile(b.get("bot_dir") or "")
-        alive = _process_alive(pid)
+        alive = _dedicated_bot_process_alive(pid)
         ok_token, info = await self._validate_bot_token(b["token"])
         if alive and ok_token:
             msg = f"🟢 **ربات #{bot_id} سالم است**\nپروسه: زنده (PID {pid})\nتوکن: پاسخ می‌دهد ({info})"
@@ -9338,6 +9367,11 @@ class SaaSBot:
 
     async def _sweep_expired_dedicated_bots(self):
         """ربات‌های اختصاصی منقضی‌شده: فرآیند متوقف و وضعیت revoke."""
+        # v2.23.10 (Task 54): reap دوره‌ای — زامبی‌های زیرپروسه‌های اختصاصیِ
+        # مرده همین عمرِ پروسه را جمع می‌کند (waitpid WNOHANG).
+        _n_reaped = reap_dedicated_children()
+        if _n_reaped:
+            print(f"🧟 [dedicated] {_n_reaped} فرآیند مرده reaped شد.")
         for dbot in list_active_dedicated_bots():
             if not dbot.get("expire_date"):
                 continue

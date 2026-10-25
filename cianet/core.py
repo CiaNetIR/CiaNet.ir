@@ -8421,7 +8421,7 @@ DEBUG = os.environ.get("DEBUG", "").strip() == "1"
 # اجراست (مثلاً هنگام گزارش باگ، می‌توان از کاربر خواست این عدد را در
 # ابتدای لاگ اجرا چک کند تا مطمئن شد فایل صحیح deploy شده و __pycache__
 # قدیمی اجرا نمی‌شود).
-BUILD_VERSION = "2026-10-23-v2.23.9"
+BUILD_VERSION = "2026-10-25-v2.23.10"
 
 # ══════════════════════════════════════════════════════════════════
 #  PATCH (v2.4.0): سیستم چندزبانه (i18n)
@@ -9731,17 +9731,32 @@ def _spawn_dedicated_bot(bot_id: int, owner_id: int, token: str) -> str:
     bot_dir = os.path.join(base_dir, str(bot_id))
     os.makedirs(bot_dir, exist_ok=True)
     api_id, api_hash = _first_account_creds(load_config())
-    cfg = {
-        "base": {
-            "type": "user",
-            "api_id": api_id,
-            "api_hash": api_hash,
-            "user_id": owner_id,
-            "disabled": True,
-            "_placeholder": "پایه‌ی مشترک — فقط منبع api_id/api_hash؛ اجرا نمی‌شود",
-        }
+    # v2.23.10 (Task 54 · DATA-LOSS): قبلاً config.json فرزند در هر spawn
+    # عیناً با «فقط base» بازنویسی می‌شد. برای spawnِ اول درست است، اما
+    # برای restart/toggle/بازیابیِ رباتِ راه‌افتاده یعنی پاک‌شدنِ همه‌ی
+    # اکانت‌هایی که مالک از پنل ربات اختصاصی‌اش لاگین کرده بود (سشن‌ها
+    # روی دیسک می‌ماندند ولی ورودی‌های config — و با آنها استارتِ خودکار —
+    # از بین می‌رفت). حالا فقط «base» (منبع api_id/api_hash) refresh
+    # می‌شود و بقیه‌ی ورودی‌ها حفظ می‌شوند.
+    cfg_path = os.path.join(bot_dir, "config.json")
+    cfg = {}
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, encoding="utf-8") as f:
+                _old = json.load(f)
+            if isinstance(_old, dict):
+                cfg = _old
+        except Exception:
+            cfg = {}  # config خراب → شروع تمیز بهتر از کرشِ spawn است
+    cfg["base"] = {
+        "type": "user",
+        "api_id": api_id,
+        "api_hash": api_hash,
+        "user_id": owner_id,
+        "disabled": True,
+        "_placeholder": "پایه‌ی مشترک — فقط منبع api_id/api_hash؛ اجرا نمی‌شود",
     }
-    with open(os.path.join(bot_dir, "config.json"), "w", encoding="utf-8") as f:
+    with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     # BUG-22 (P1-4, §20.3): این config حاوی api_id/api_hashِ مشترکِ کلِ سرور
     # است؛ بدون chmod با umask پیش‌فرض (معمولاً 0644) برای هر کاربرِ دیگری
@@ -9771,6 +9786,20 @@ def _spawn_dedicated_bot(bot_id: int, owner_id: int, token: str) -> str:
     # HelperBotی بالا نمی‌آورد — به پشتیبانی از طریق AdminBot خودش
     # (با ADMIN_BOT_TOKEN که در بالا pass شد) جواب می‌دهد.
     env.pop("HELPER_BOT_TOKEN", None)
+    # v2.23.10 (Task 54 · CRITICAL): پنل وب در زیرپروسه‌ی اختصاصی هرگز
+    # بالا نمی‌آید. env پدر عیناً کپی می‌شود (dict(os.environ))، پس بدون
+    # این سطر، CIANET_EMBED_PANEL=1 پدر به فرزند می‌رسد و فرزند پنل را
+    # روی همان پورتِ نمونه‌ی اصلی bind می‌کند → Errno 98 → SystemExit
+    # کل فرآیند. گاردِ main() لایه‌ی اول است؛ این سطر لایه‌ی دوم است تا
+    # حتی با برگشتِ رگرسیون در یکی، دومی نجات دهد.
+    env["CIANET_EMBED_PANEL"] = "0"
+    # v2.23.10 (Task 54): آپدیت خودکار فقط وظیفه‌ی نمونه‌ی اصلی است. اگر
+    # ارث ببرد، زیرپروسه‌ی اختصاصی هم loop آپدیت می‌سازد؛ مسیر restartِ
+    # آپدیتر در انتها systemctl (که برای این زیرپروسه یعنی restart نمونه‌ی
+    # اصلی، نه خودش) و در شکستش SIGTERM به خودِ زیرپروسه است — یعنی ربات
+    # اختصاصی بعد از اولین آپدیتِ هم‌زمان می‌میرد و هیچ سوپروایزری او را
+    # برنمی‌گرداند. حذف صریح از env فرزند.
+    env.pop("CIANET_AUTO_UPDATE", None)
     log_path = os.path.join(bot_dir, "bot.log")
     with open(log_path, "a", encoding="utf-8") as log_f:
         proc = _sp.Popen(
@@ -9780,11 +9809,116 @@ def _spawn_dedicated_bot(bot_id: int, owner_id: int, token: str) -> str:
             stdout=log_f,
             stderr=_sp.STDOUT,
         )
+    # v2.23.10 (Task 54): مرجعِ قویِ Popen — بدون آن، بعد از GC شدنِ شیء،
+    # فرزندِ مرده زامبی می‌ماند و os.kill(pid, 0) روی زامبی موفق است؛
+    # یعنی _process_alive مرده را «زنده» گزارش می‌کرد و پنل OWNER مدتی
+    # «در حال اجرا» نشان می‌داد. reap_dedicated_children با poll زامبی را
+    # می‌بلعد و وضعیت واقعی دیده می‌شود.
+    _DEDICATED_PROCS[bot_id] = proc
     # pidfile برای مدیریت (توقف/سلامت) — هم فرآیندِ والد هم بعداً OWNER از آن
     # استفاده می‌کند تا بدون نگه‌داشتن handle، PID را پیدا کند.
     with open(os.path.join(bot_dir, "pid.txt"), "w", encoding="utf-8") as f:
         f.write(str(proc.pid))
     return bot_dir
+
+
+# رجیستری زیرپروسه‌های اختصاصیِ همین عمرِ پروسه — {bot_id: Popen}
+_DEDICATED_PROCS: dict = {}
+
+
+def reap_dedicated_children() -> int:
+    """زامبی‌های ربات‌های اختصاصی را poll می‌کند (waitpid WNOHANG) و
+    ورودی‌های مرده را از رجیستری حذف می‌کند. تعدادِ موارد reaped را
+    برمی‌گرداند. هر ساعتی از expiry_loop و در نمایش فهرست ربات‌های
+    اختصاصی صدا زده می‌شود — زامبیِ انباشته هم PID table را کثیف می‌کند
+    هم liveness را دروغگو می‌سازد (v2.23.10 · Task 54)."""
+    n = 0
+    for bid in list(_DEDICATED_PROCS.keys()):
+        proc = _DEDICATED_PROCS.get(bid)
+        if proc is None:
+            continue
+        try:
+            if proc.poll() is not None:
+                _DEDICATED_PROCS.pop(bid, None)
+                n += 1
+        except Exception:
+            _DEDICATED_PROCS.pop(bid, None)
+    return n
+
+
+def _dedicated_bot_process_alive(pid: int) -> bool:
+    """لایه‌ی سخت‌گیرانه‌ترِ liveness برای ربات‌های اختصاصی: علاوه بر
+    زنده‌بودنِ PID، روی لینوکس cmdline پروسه را هم چک می‌کند که واقعاً
+    «main.py all» خودِ ما باشد. بدون این، PIDِ قدیمیِ بازیافت‌شده توسط
+    یک پروسه‌ی بی‌ربط، رباتِ مرده را «زنده» جلوه می‌دهد — ریسکِ جدی
+    برای auto-respawn که در آن تصمیمِ بالا آوردن دوباره خودکار گرفته
+    می‌شود (v2.23.10 · Task 54)."""
+    if not _process_alive(pid):
+        return False
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            cmd = f.read().replace(b"\x00", b" ")
+        return b"main.py" in cmd
+    except Exception:
+        # /proc در دسترس نیست (غیرلینوکس) → همان حکمِ _process_alive
+        return True
+
+
+async def _respawn_dead_dedicated_bots(delay: float = 12.0):
+    """ربات‌های اختصاصیِ «active ولی مرده» را بعد از بوتِ نمونه‌ی اصلی
+    دوباره بالا می‌آورد (v2.23.10 · Task 54).
+
+    چرا: systemd با KillMode=control-group (پیش‌فرضِ یونیتِ سرویس) موقعِ
+    restart/stop سرویسِ اصلی، همه‌ی زیرپروسه‌ها — از جمله ربات‌های
+    اختصاصیِ در حال اجرا — را هم SIGTERM می‌کند. هیچ سوپروایزری آنها را
+    برنمی‌گرداند؛ نتیجه بعد از هر آپدیت/ری‌استارت پنل، همه‌ی ربات‌های
+    مشتری‌ها خاموش و «active در DB ولی مرده» می‌ماندند تا OWNER دکمه‌ی
+    هرکدام را دستی بزند. این حلقه یک‌بار در بوت اجرا می‌شود (همراه با
+    گاردِ IS_DEDICATED_BOT در محلِ spawn) و هر رباتِ فعالِ مرده و
+    انقضا-نشده را respawn می‌کند."""
+    try:
+        # init_db توسط SaaSBot.start() در همان ثانیه‌های اول صدا زده
+        # می‌شود؛ این delay هم تداخلِ هم‌زمان نمی‌سازد هم صبرِ جاافتادنِ
+        # DB را دارد. init_db خودش idempotent است.
+        await asyncio.sleep(delay)
+        init_db()
+        _n = 0
+        for dbot in list_active_dedicated_bots():
+            # رباتِ منقضی را احیا نکن — sweep ساعتی خودش revoke می‌کند.
+            # تاریخِ خراب هم احیا نمی‌شود (fail-closed) — sweep هشدارش را لاگ می‌کند.
+            _expired = False
+            if dbot.get("expire_date"):
+                try:
+                    _expired = _parse_date(dbot["expire_date"]) <= datetime.now(timezone.utc)
+                except Exception:
+                    _expired = True
+            if _expired:
+                continue
+            pid = dbot.get("pid") or _read_pidfile(dbot.get("bot_dir") or "")
+            if _dedicated_bot_process_alive(pid):
+                continue
+            try:
+                bot_dir = _spawn_dedicated_bot(
+                    dbot["id"], dbot["owner_id"], dbot["token"])
+                new_pid = _read_pidfile(bot_dir)
+                update_dedicated_bot_status(
+                    dbot["id"], "active", bot_dir=bot_dir, pid=new_pid)
+                log_action(0, "dedicated_bot_auto_respawned",
+                           f"bot#{dbot['id']} pid={new_pid} (boot recovery)")
+                _n += 1
+                print(f"♻️ [dedicated] bot#{dbot['id']} بعد از restartِ "
+                      f"سرور دوباره بالا آمد (pid={new_pid})")
+                # بین spawnها فاصله بینداز — تلگرام و دیسک نباید همزمان
+                # زیرِ بارِ چند بوتِ سرد بیایند
+                await asyncio.sleep(3)
+            except Exception as e:
+                print(f"⚠️ [dedicated] respawn bot#{dbot['id']} ناموفق: {e}")
+        if _n:
+            print(f"♻️ [dedicated] بازیابیِ بوت: {_n} ربات اختصاصی دوباره بالا آمد.")
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        print(f"⚠️ [dedicated] auto-respawn ناموفق: {e}")
 
 
 def _read_pidfile(bot_dir: str) -> int:
@@ -9798,9 +9932,34 @@ def _read_pidfile(bot_dir: str) -> int:
 
 
 def _process_alive(pid: int) -> bool:
-    """آیا فرآیندی با این PID زنده است؟ (چکِ بدون سیگنال — فقط وجود)"""
+    """آیا فرآیندی با این PID زنده است؟ (چکِ بدون سیگنال — فقط وجود)
+
+    v2.23.10 (Task 54): زامبی دیگر «زنده» نیست. os.kill(pid, 0) روی
+    فرآیندِ مرده‌ی هنوز-reap-نشده (جامبی) موفق است — پدرِش wait نکرده
+    است. نتیجه در تولید: ربات اختصاصیِ مرده در پنل OWNER «در حال اجرا»
+    دیده می‌شد و بعداً به‌نظر می‌رسید «خاموش شده» است. روی لینوکس state
+    واقعی از /proc/<pid>/stat خوانده می‌شود؛ در نبودِ /proc (غیرلینوکس)
+    fallback همان رفتار قبلی است."""
     if not pid or pid <= 0:
         return False
+    # لایه‌ی ۱ — /proc فقط روی لینوکس: state=='Z' یعنی مرده (منتظر reap).
+    # اگر خودِ /proc وجود نداشته باشد (غیرلینوکس) → fallback سیگنال؛
+    # اگر /proc هست ولی فایلِ این pid نیست → پروسه حتا وجود ندارد.
+    if os.path.isdir("/proc"):
+        try:
+            with open(f"/proc/{int(pid)}/stat", "rb") as f:
+                raw = f.read()
+            # نامِ پروسه داخل پرانتز است و می‌تواند ')' داشته باشد؛ از
+            # آخرین ')' بعد از آن parse می‌کنیم. فیلدِ بعد از نام، state است.
+            _state = raw[raw.rindex(b")") + 2:raw.rindex(b")") + 3].decode(
+                "ascii", "replace")
+            if _state == "Z":
+                return False
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+        except Exception:
+            pass  # خواندن ناموفق بود → fallback سیگنال
+    # لایه‌ی ۲ — چکِ سیگنال صفر
     try:
         os.kill(pid, 0)
         return True
@@ -11389,6 +11548,14 @@ async def _run_all_accounts(cfg: dict) -> None:
     except Exception as e:
         print(f"⚠️ راه‌اندازی ربات CiaNetSelf ناموفق بود (بقیه‌ی سیستم عادی ادامه می‌دهد): {e}")
 
+    # v2.23.10 (Task 54): بازیابیِ بوت — ربات‌های اختصاصیِ «active ولی مرده»
+    # (کشته‌شده توسط restart سرویس؛ systemd با KillMode=control-group همه‌ی
+    # زیرپروسه‌ها را می‌کشد و هیچ‌کس آنها را برنمی‌گرداند) بعد از بالا
+    # آمدنِ نمونه‌ی اصلی دوباره spawn می‌شوند. فقط در نمونه‌ی اصلی —
+    # زیرپروسه‌ی اختصاصی DB جدا و خالی دارد و نباید بازیاب باشد.
+    if not IS_DEDICATED_BOT:
+        _spawn_bg(_respawn_dead_dedicated_bots(), "dedicated_boot_respawn")
+
     # ربات کمکی (helper) از فایلِ جداگانه‌ی helper.py بالا می‌آید — اسپاون
     # در همان ابتدای main() انجام می‌شود (نه اینجا)، تا همه‌ی مسیرهای اجرا
     # (all / اکانت تکی / interactive) پوشش داده شوند.
@@ -11580,8 +11747,17 @@ async def main():
     # v2.8.6 BUGFIX: embed panel در همه‌ی حالت‌ها شروع می‌شه، نه فقط "all".
     # این تضمین می‌کنه که اگه کاربر `python main.py <tag>` یا interactive
     # اجرا کنه، پنل وب هم بالا بیاد.
+    # v2.23.10 (Task 54 · CRITICAL): ربات‌های اختصاصی مستثنی شدند. زیرپروسه‌ی
+    # اختصاصی env پدر (شامل CIANET_PANEL_PORT یا پیش‌فرض 8000) را به ارث
+    # می‌برد و پورت پنلِ نمونه‌ی اصلی از قبل گرفته شده است → bind شکست
+    # می‌خورد → uvicorn داخل تسک sys.exit(1) می‌زند → SystemExit کلِ
+    # پروسه‌ی ربات اختصاصی را ~۳ ثانیه بعد از spawn می‌کشت (ربات «اصلاً
+    # روشن نمی‌شد»). همان الگوی گاردِ حلقه‌ی scheduled_messages پایین‌تر.
     embed_panel_env = os.environ.get("CIANET_EMBED_PANEL", "1").strip().lower()
-    if embed_panel_env in ("1", "true", "yes"):
+    if IS_DEDICATED_BOT:
+        print("ℹ️ [embed_panel] نمونه‌ی ربات اختصاصی است — پنل وب فقط در "
+              "نمونه‌ی اصلی اجرا می‌شود (تداخل پورت با سرور اصلی).")
+    elif embed_panel_env in ("1", "true", "yes"):
         panel_port = int(os.environ.get("CIANET_PANEL_PORT", "8000"))
         # BUG-17b (P1-4, §20.7): قبلاً با asyncio.create_task خام و بدون هیچ
         # مرجعی spawn می‌شد — تسک ممکن بود توسط GC وسطِ اجرا نابود شود.
@@ -11687,7 +11863,13 @@ def _run_forever():
 # دسترسی مستقیم به ACCOUNTS dict و Telethon clients داشته باشد.
 
 async def _embed_web_panel(host: str = "127.0.0.1", port: int = 8000):
-    """شروع web panel در همین پروسه — برای دسترسی به Telethon clients."""
+    """شروع web panel در همین پروسه — برای دسترسی به Telethon clients.
+
+    v2.23.10 (Task 54): SystemExit هم بلعیده می‌شود. uvicorn روی شکستِ
+    bind (پورتِ اشغال) داخل serve فقط sys.exit(1) می‌زند — SystemExit از
+    Exception ارث نمی‌برد، پس except قبلی آن را نمی‌گرفت و کلِ پروسه
+    (همه‌ی سلف‌بات‌ها + ربات + پنل) با exit code 1 می‌میرد. پنل باید
+    best-effort بماند: خطا لاگ شود، بقیه‌ی سیستم زنده بماند."""
     try:
         import uvicorn
         config = uvicorn.Config(
@@ -11700,8 +11882,12 @@ async def _embed_web_panel(host: str = "127.0.0.1", port: int = 8000):
         server = uvicorn.Server(config)
         # در همین event loop اجرا کن — نه پروسه‌ی جدا
         await server.serve()
-    except Exception as e:
-        print(f"⚠️ [embed_panel] خطا در شروع web panel: {e}")
+    except (Exception, SystemExit) as e:
+        print(f"⚠️ [embed_panel] خطا در شروع web panel (port {port}): "
+              f"{type(e).__name__}: {e} — بقیه‌ی سیستم ادامه می‌دهد.")
+    except BaseException as e:  # noqa: BLE001 — KeyboardInterrupt و امثالش
+        print(f"⚠️ [embed_panel] توقف با {type(e).__name__}.")
+        raise
 
 
 
